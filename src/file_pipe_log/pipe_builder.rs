@@ -266,11 +266,32 @@ impl<F: FileSystem> DualPipesBuilder<F> {
         }
         if lock {
             self.dir_locks.push(lock_dir(dir)?);
+            if created {
+                if let Some(parent) = dir.parent() {
+                    let parent = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    if let Err(e) = try_sync_dir(parent) {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            warn!(
+                                "failed to sync parent directory {} after creating {}: {e}",
+                                parent.display(),
+                                dir.display()
+                            );
+                        } else {
+                            return Err(e.into());
+                        }
+                    }
+                }
+            }
         }
         self.dirs.push(dir.to_path_buf());
         let path_id = self.dirs.len() - 1;
-        let prev_log_count = self.append_file_names.len() + self.rewrite_file_names.len();
 
+        // Scan even when we just created `dir`, in case another instance raced
+        // between `create_dir` and `lock_dir`.
         fs::read_dir(dir)?.try_for_each(|e| -> Result<()> {
             let dir_entry = e?;
             let p = dir_entry.path();
@@ -306,30 +327,7 @@ impl<F: FileSystem> DualPipesBuilder<F> {
                 }
             }
             Ok(())
-        })?;
-        let has_logs_in_dir =
-            self.append_file_names.len() + self.rewrite_file_names.len() > prev_log_count;
-        if lock && (created || !has_logs_in_dir) {
-            if let Some(parent) = dir.parent() {
-                let parent = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                if let Err(e) = try_sync_dir(parent) {
-                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                        warn!(
-                            "failed to sync parent directory {} after creating {}: {e}",
-                            parent.display(),
-                            dir.display()
-                        );
-                    } else {
-                        return Err(e.into());
-                    }
-                }
-            }
-        }
-        Ok(())
+        })
     }
 
     /// Reads through log items in all available log files, and replays them to
@@ -444,9 +442,6 @@ impl<F: FileSystem> DualPipesBuilder<F> {
                                     queue, f.seq, e
                                 );
                                 f.handle.truncate(0)?;
-                                if is_last_file {
-                                    f.handle.sync()?;
-                                }
                                 f.format = LogFileFormat::default();
                                 continue;
                             } else {
@@ -624,40 +619,25 @@ impl<F: FileSystem> DualPipesBuilder<F> {
     /// Builds a [`DualPipes`] that contains all available log files.
     pub fn finish(mut self) -> Result<DualPipes<F>> {
         self.initialize_files()?;
-        let dirs = std::mem::take(&mut self.dirs);
-        let append_files = std::mem::take(&mut self.append_files);
-        let rewrite_files = std::mem::take(&mut self.rewrite_files);
-        let recycled_files = std::mem::take(&mut self.recycled_files);
         let appender = SinglePipe::open(
             &self.cfg,
-            dirs.clone(),
+            self.dirs.clone(),
             self.file_system.clone(),
             self.listeners.clone(),
             LogQueue::Append,
-            append_files,
-            recycled_files,
+            self.append_files,
+            self.recycled_files,
         )?;
         let rewriter = SinglePipe::open(
             &self.cfg,
-            dirs,
+            self.dirs,
             self.file_system.clone(),
             self.listeners.clone(),
             LogQueue::Rewrite,
-            rewrite_files,
+            self.rewrite_files,
             Vec::new(),
         )?;
-        let dir_locks = std::mem::take(&mut self.dir_locks);
-        DualPipes::open(dir_locks, appender, rewriter)
-    }
-}
-
-impl<F: FileSystem> Drop for DualPipesBuilder<F> {
-    fn drop(&mut self) {
-        for lock in &self.dir_locks {
-            if let Err(e) = FileExt::unlock(lock) {
-                error!("error while unlocking directory: {e}");
-            }
-        }
+        DualPipes::open(self.dir_locks, appender, rewriter)
     }
 }
 
